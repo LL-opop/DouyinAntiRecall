@@ -1,0 +1,11 @@
+Package: com.llopop.douyinantirecall
+Name: DouyinAntiRecall
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: iOS 抖音防撤回插件（支持 Rootless 无根越狱、在线全类型拦截、跨进程 APNs 离线文字还原、真实昵称提示与点击定位高亮）
+Maintainer: LL-opop
+Author: LL-opop
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
+Conflicts: com.study.douyinantirecall
+Replaces: com.study.douyinantirecall
