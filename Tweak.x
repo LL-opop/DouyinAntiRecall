@@ -2,6 +2,8 @@
 #import <UIKit/UIKit.h>
 // 引入 Foundation 框架：提供字符串、集合、JSON 解析、日期格式化、NSUserDefaults、GCD 队列等基础能力
 #import <Foundation/Foundation.h>
+// 引入 Objective-C Runtime 头文件：提供关联对象（用于防重复绑定双指快捷菜单手势）
+#import <objc/runtime.h>
 
 // =============================================================================
 // 第一部分：抖音 IM 原生类接口声明（仅告诉编译器方法签名，避免 ARC 编译警告或报错）
@@ -99,6 +101,20 @@
 @property (nonatomic, copy) NSAttributedString *attributedText;
 @end
 
+// 声明聊天主页面控制器（用于绑定双指轻点快捷开关菜单）
+@interface AWEIMMessageListViewController : UIViewController
+- (void)dar_handleSettingsTwoFingerTap:(UITapGestureRecognizer *)gr;
+@end
+
+// 声明 TIMX 底层长连接与回退网络请求类（用于第 3 层单向防已读 Protobuf 兜底防火墙）
+@interface TIMXLongConnectionPBRequest : NSObject
+@property (nonatomic, strong) id message;
+@end
+
+@interface TIMXAutoFallbackRequest : NSObject
+@property (nonatomic, assign) BOOL shouldSkipNetworkRequest;
+@end
+
 // 声明其他运行时安全探测方法（实际调用前均会先用 respondsToSelector: 检查）
 @interface NSObject (DARRuntimeMethods)
 - (void)setExtDictionary:(NSDictionary *)extDictionary;
@@ -114,17 +130,168 @@
 - (NSString *)displayName;
 - (id)conversation;
 - (id)addLocalMessageService;
+- (void)removeAll;
 @end
 
 // =============================================================================
-// 第二部分：三套持久化 ID 集合 + 原消息预览与跳转映射（彻底根治误报与刷屏）
-// 核心防刷屏铁律：
-//   1. 只拦截并丢弃真正带撤回 ext 的 50002 / 40001 / 占位包（彻底移除误杀点赞的 extR=0 规则）；
-//   2. 只有当真正的在线实时撤回包（type=50002 且 extR=1，或 updateSavedMessage 拦截到真实原消息）
-//      命中了本地已缓存的原消息时，才插入唯一一条居中提示；
-//      绝对不对启动历史同步里的 40001 / setRecalled: / 无 targetID / 无 convID 发提示！
-//   3. 严格要求 targetIDs 非空且 convID 精确匹配，绝不跨会话乱插、绝不重复刷屏。
+// 第二部分：功能开关持久化（防撤回 / 单向防已读回执）+ 三套持久化 ID 集合与预览映射
+// 说明：
+//   - 在任意聊天页「双指轻点」即可弹出快捷开关菜单，实时切换、无需重启抖音；
+//   - 同时同步写入共享 App Group，后台通知扩展 AwemeNotificationService 也能实时读取开关状态。
 // =============================================================================
+
+static NSString *const kDARAppGroupID = @"group.com.ss.iphone.ugc.Aweme.extension";
+static const NSUInteger kDARMaxAPNsCacheEntries = 120;
+
+static NSString *const kDARAntiRecallEnabledDefaultsKey = @"dar_anti_recall_enabled_v1";
+static NSString *const kDARBlockReadReceiptEnabledDefaultsKey = @"dar_block_read_receipt_enabled_v1";
+static const void *kDARTwoFingerGestureAttachedKey = &kDARTwoFingerGestureAttachedKey;
+
+static BOOL gDARAntiRecallEnabled = YES;
+static BOOL gDARBlockReadReceiptEnabled = YES;
+
+static NSString *dar_appGroupCachesDir(void) {
+    static NSString *dirPath = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURL *groupURL = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kDARAppGroupID];
+        if (groupURL.path.length > 0) {
+            NSString *caches = [[groupURL.path stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:@"Caches"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:caches withIntermediateDirectories:YES attributes:nil error:nil];
+            dirPath = caches;
+        }
+    });
+    return dirPath;
+}
+
+static NSString *dar_sharedSettingsFilePath(void) {
+    NSString *dir = dar_appGroupCachesDir();
+    return dir.length > 0 ? [dir stringByAppendingPathComponent:@"dar_settings_v1.plist"] : nil;
+}
+
+static void dar_loadSettingsOnce(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSNumber *ar = [ud objectForKey:kDARAntiRecallEnabledDefaultsKey];
+        NSNumber *rr = [ud objectForKey:kDARBlockReadReceiptEnabledDefaultsKey];
+
+        // 若当前进程（如通知扩展）的 standardUserDefaults 中尚未写入，则从共享 App Group 文件同步
+        if (!ar || !rr) {
+            NSString *path = dar_sharedSettingsFilePath();
+            NSDictionary *shared = path.length > 0 ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
+            if ([shared isKindOfClass:[NSDictionary class]]) {
+                if (!ar && [shared[kDARAntiRecallEnabledDefaultsKey] respondsToSelector:@selector(boolValue)]) {
+                    ar = shared[kDARAntiRecallEnabledDefaultsKey];
+                }
+                if (!rr && [shared[kDARBlockReadReceiptEnabledDefaultsKey] respondsToSelector:@selector(boolValue)]) {
+                    rr = shared[kDARBlockReadReceiptEnabledDefaultsKey];
+                }
+            }
+        }
+
+        // 首次安装默认两项功能均开启
+        gDARAntiRecallEnabled = ar ? [ar boolValue] : YES;
+        gDARBlockReadReceiptEnabled = rr ? [rr boolValue] : YES;
+    });
+}
+
+static void dar_persistSettings(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:gDARAntiRecallEnabled forKey:kDARAntiRecallEnabledDefaultsKey];
+    [ud setBool:gDARBlockReadReceiptEnabled forKey:kDARBlockReadReceiptEnabledDefaultsKey];
+    NSString *path = dar_sharedSettingsFilePath();
+    if (path.length > 0) {
+        NSDictionary *dict = @{
+            kDARAntiRecallEnabledDefaultsKey: @(gDARAntiRecallEnabled),
+            kDARBlockReadReceiptEnabledDefaultsKey: @(gDARBlockReadReceiptEnabled)
+        };
+        [dict writeToFile:path atomically:YES];
+    }
+}
+
+static BOOL dar_isAntiRecallEnabled(void) {
+    dar_loadSettingsOnce();
+    return gDARAntiRecallEnabled;
+}
+
+static BOOL dar_isBlockReadReceiptEnabled(void) {
+    dar_loadSettingsOnce();
+    return gDARBlockReadReceiptEnabled;
+}
+
+// 后台通知扩展每次收到推送时直接读取磁盘最新共享配置（确保主进程刚关掉防撤回后扩展立刻生效）
+static BOOL dar_isAntiRecallEnabledForExtension(void) {
+    NSString *path = dar_sharedSettingsFilePath();
+    if (path.length > 0) {
+        NSDictionary *shared = [NSDictionary dictionaryWithContentsOfFile:path];
+        if ([shared isKindOfClass:[NSDictionary class]] &&
+            [shared[kDARAntiRecallEnabledDefaultsKey] respondsToSelector:@selector(boolValue)]) {
+            return [shared[kDARAntiRecallEnabledDefaultsKey] boolValue];
+        }
+    }
+    return YES;
+}
+
+static void dar_setAntiRecallEnabled(BOOL enabled) {
+    dar_loadSettingsOnce();
+    gDARAntiRecallEnabled = enabled;
+    dar_persistSettings();
+}
+
+static void dar_setBlockReadReceiptEnabled(BOOL enabled) {
+    dar_loadSettingsOnce();
+    gDARBlockReadReceiptEnabled = enabled;
+    dar_persistSettings();
+}
+
+// 根据系统语言自动切换中文/英文菜单文案
+static BOOL dar_isChineseLocale(void) {
+    NSString *lang = [NSLocale preferredLanguages].firstObject;
+    return ([lang isKindOfClass:[NSString class]] && [lang hasPrefix:@"zh"]);
+}
+
+static inline NSString *dar_L(NSString *zh, NSString *en) {
+    return dar_isChineseLocale() ? zh : en;
+}
+
+// 顶部悬浮轻量提示条（切换开关后 1.4 秒自动淡出，不打断聊天操作）
+static void dar_showFloatingToast(UIView *hostView, NSString *text) {
+    if (!hostView || text.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *container = hostView.window ?: hostView;
+        UILabel *pill = [[UILabel alloc] init];
+        pill.text = text;
+        pill.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
+        pill.textColor = [UIColor whiteColor];
+        pill.textAlignment = NSTextAlignmentCenter;
+        pill.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.82];
+        pill.layer.cornerRadius = 18.0;
+        pill.layer.masksToBounds = YES;
+        pill.userInteractionEnabled = NO;
+        pill.alpha = 0.0;
+
+        CGSize textSize = [text sizeWithAttributes:@{NSFontAttributeName: pill.font}];
+        CGFloat w = MIN(container.bounds.size.width - 40.0, ceil(textSize.width) + 34.0);
+        CGFloat h = 36.0;
+        CGFloat topInset = container.safeAreaInsets.top;
+        CGFloat y = MAX(topInset + 12.0, 56.0);
+        pill.frame = CGRectMake((container.bounds.size.width - w) * 0.5, y, w, h);
+        [container addSubview:pill];
+
+        [UIView animateWithDuration:0.2 animations:^{
+            pill.alpha = 1.0;
+        } completion:^(BOOL finished) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [UIView animateWithDuration:0.25 animations:^{
+                    pill.alpha = 0.0;
+                } completion:^(BOOL done) {
+                    [pill removeFromSuperview];
+                }];
+            });
+        }];
+    });
+}
 
 static NSString *const kDARSelfRecalledDefaultsKey = @"dar_self_recalled_ids";
 static const NSUInteger kDARMaxSavedSelfIDs = 200;
@@ -663,7 +830,7 @@ static BOOL dar_hasPreviewInStore(id obj) {
 // 凡是 AWEIMRecallMessage 提示自身、40001/50002、服务端占位串 "Recall Content Hided"、或者空壳 "{}"，
 // 一律返回 NO（保持原生 recalled=YES），彻底消灭白色空白气泡和黑色空胶囊，让离线撤回正常显示原生“xxx撤回了一条消息”！
 static BOOL dar_shouldForceKeepUnrecalled(id obj) {
-    if (!obj || dar_isSelfRecalled(obj)) return NO;
+    if (!dar_isAntiRecallEnabled() || !obj || dar_isSelfRecalled(obj)) return NO;
     Class recallCls = NSClassFromString(@"AWEIMRecallMessage");
     if (recallCls && [obj isKindOfClass:recallCls]) return NO;
 
@@ -918,7 +1085,7 @@ static void dar_logRecallEvent(NSString *tag, id savedMsg, id newMsg) {
 // 严格版覆盖拦截判断：彻底移除旧版误杀视频点赞/表情回应的 extR=0 兜底条件！
 // 只有明确带有撤回 ext 标记或 "Recall Content Hided" 占位串时才认定为对方撤回
 static BOOL dar_isRemoteRecallOverwrite(id savedMsg, id newMsg) {
-    if (!savedMsg || !newMsg) return NO;
+    if (!dar_isAntiRecallEnabled() || !savedMsg || !newMsg) return NO;
     if (dar_isSelfRecalled(savedMsg) || dar_isSelfRecalled(newMsg)) return NO;
 
     NSUInteger savedLen = 0, newLen = 0;
@@ -1723,22 +1890,7 @@ static NSAttributedString *dar_styledAttributedNoticeForTips(NSString *tips, NSS
 //   填回消息体并生成居中提示，真正做到杀后台离线文字防撤回！
 // =============================================================================
 
-static NSString *const kDARAppGroupID = @"group.com.ss.iphone.ugc.Aweme.extension";
-static const NSUInteger kDARMaxAPNsCacheEntries = 120;
-
-static NSString *dar_appGroupCachesDir(void) {
-    static NSString *dirPath = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSURL *groupURL = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kDARAppGroupID];
-        if (groupURL.path.length > 0) {
-            NSString *caches = [[groupURL.path stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:@"Caches"];
-            [[NSFileManager defaultManager] createDirectoryAtPath:caches withIntermediateDirectories:YES attributes:nil error:nil];
-            dirPath = caches;
-        }
-    });
-    return dirPath;
-}
+// （kDARAppGroupID / kDARMaxAPNsCacheEntries / dar_appGroupCachesDir 已定义在第二部分，供开关与推送缓存共用）
 
 static NSString *dar_apnsCacheFilePath(void) {
     NSString *dir = dar_appGroupCachesDir();
@@ -2325,7 +2477,12 @@ static BOOL dar_applyRestoredTextToMessage(id msg, NSString *restoredText) {
 // =============================================================================
 
 static BOOL dar_handleIncomingRecallCandidate(id msg, NSString *tag) {
-    if (!msg || dar_isSelfRecalled(msg)) return NO;
+    if (!msg) return NO;
+    if (!dar_isAntiRecallEnabled()) {
+        // 防撤回开关关闭时 100% 放行原生流程
+        return NO;
+    }
+    if (dar_isSelfRecalled(msg)) return NO;
 
     BOOL extRecall = dar_extIndicatesRecall(msg);
     BOOL isPlaceholder = dar_contentIsServerRecallPlaceholder(msg);
@@ -2550,7 +2707,7 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 }
 
 - (void)hardDeleteFilesBelongToMessage:(id)msgID InConversation:(id)convID {
-    if (msgID && !dar_isSelfRecalled(msgID)) {
+    if (dar_isAntiRecallEnabled() && msgID && !dar_isSelfRecalled(msgID)) {
         dar_logRecallEvent(@"BLOCK_HARD_DELETE_FILES", msgID, nil);
         return;
     }
@@ -2558,7 +2715,7 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 }
 
 - (void)softDeleteMessageWithIdentifier:(id)mid serverMessageID:(long long)sid inConversationWithIdentifier:(id)cid completion:(id)comp {
-    if ((mid && dar_isInterceptedRecall(mid)) || (sid != 0 && dar_isInterceptedRecall(@(sid)))) {
+    if (dar_isAntiRecallEnabled() && ((mid && dar_isInterceptedRecall(mid)) || (sid != 0 && dar_isInterceptedRecall(@(sid))))) {
         dar_logRecallEvent(@"BLOCK_SOFT_DELETE_MSG", mid, nil);
         return;
     }
@@ -2570,7 +2727,7 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 %hook TIMXECOMMessageNewStore
 
 - (void)dealWithRecallWhenUpdateMessageExtWithMessage:(id)message savedMessage:(id)savedMessage update:(id)update reason:(id)reason {
-    if (!dar_isSelfRecalled(savedMessage) && !dar_isSelfRecalled(message)) {
+    if (dar_isAntiRecallEnabled() && !dar_isSelfRecalled(savedMessage) && !dar_isSelfRecalled(message)) {
         dar_logRecallEvent(@"ecomDealWithRecall", savedMessage, message);
         dar_markInterceptedRecall(savedMessage);
         dar_markInterceptedRecall(message);
@@ -2620,12 +2777,12 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 }
 
 - (BOOL)updateUnavailableWithItem:(id)item {
-    if (dar_isInterceptedRecall(self)) return NO;
+    if (dar_isAntiRecallEnabled() && dar_isInterceptedRecall(self)) return NO;
     return %orig;
 }
 
 - (void)updateUnavailableBubbleModel {
-    if (dar_isInterceptedRecall(self)) return;
+    if (dar_isAntiRecallEnabled() && dar_isInterceptedRecall(self)) return;
     %orig;
 }
 
@@ -2691,12 +2848,12 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 
 - (BOOL)recalled {
     BOOL orig = %orig;
-    if (!orig || dar_isSelfRecalled(self)) return orig;
+    if (!dar_isAntiRecallEnabled() || !orig || dar_isSelfRecalled(self)) return orig;
     return NO;
 }
 
 - (void)setRecalled:(BOOL)recalled {
-    if (recalled && !dar_isSelfRecalled(self)) {
+    if (dar_isAntiRecallEnabled() && recalled && !dar_isSelfRecalled(self)) {
         %orig(NO);
         return;
     }
@@ -2736,19 +2893,19 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 %end
 
 %hook BDECIMMessage
-- (BOOL)isRecalled { BOOL orig = %orig; return (!orig || dar_isSelfRecalled(self)) ? orig : NO; }
+- (BOOL)isRecalled { BOOL orig = %orig; return (!dar_isAntiRecallEnabled() || !orig || dar_isSelfRecalled(self)) ? orig : NO; }
 %end
 
 %hook BDECPigeonMessageV2
-- (BOOL)isRecalled { BOOL orig = %orig; return (!orig || dar_isSelfRecalled(self)) ? orig : NO; }
+- (BOOL)isRecalled { BOOL orig = %orig; return (!dar_isAntiRecallEnabled() || !orig || dar_isSelfRecalled(self)) ? orig : NO; }
 %end
 
 %hook BDECPigeonParseMessage
-- (BOOL)isRecalled { BOOL orig = %orig; return (!orig || dar_isSelfRecalled(self)) ? orig : NO; }
+- (BOOL)isRecalled { BOOL orig = %orig; return (!dar_isAntiRecallEnabled() || !orig || dar_isSelfRecalled(self)) ? orig : NO; }
 %end
 
 %hook AWEECOMIMPaasMessageBridgeNew
-- (BOOL)isRecalled { BOOL orig = %orig; return (!orig || dar_isSelfRecalled(self)) ? orig : NO; }
+- (BOOL)isRecalled { BOOL orig = %orig; return (!dar_isAntiRecallEnabled() || !orig || dar_isSelfRecalled(self)) ? orig : NO; }
 %end
 
 // =============================================================================
@@ -2817,7 +2974,7 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 }
 
 - (void)recallMessage:(id)oldMsg toMessage:(id)newMsg {
-    if (dar_isSelfRecalled(oldMsg) || dar_isSelfRecalled(newMsg)) {
+    if (!dar_isAntiRecallEnabled() || dar_isSelfRecalled(oldMsg) || dar_isSelfRecalled(newMsg)) {
         %orig;
         return;
     }
@@ -2840,10 +2997,78 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 
 %end
 
+// 在聊天主页面绑定“双指轻点”快捷开关菜单（防撤回 / 单向防已读回执，实时生效免重启）
 %hook AWEIMMessageListViewController
 
+- (void)viewDidLoad {
+    %orig;
+    if (!objc_getAssociatedObject(self, kDARTwoFingerGestureAttachedKey) && self.view) {
+        objc_setAssociatedObject(self, kDARTwoFingerGestureAttachedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UITapGestureRecognizer *twoFingerTap = [[UITapGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(dar_handleSettingsTwoFingerTap:)];
+        twoFingerTap.numberOfTouchesRequired = 2;
+        // 绝不拦截单指滑动、点赞、长按菜单或点击蓝/橙字跳转
+        twoFingerTap.cancelsTouchesInView = NO;
+        twoFingerTap.delaysTouchesBegan = NO;
+        [self.view addGestureRecognizer:twoFingerTap];
+    }
+}
+
+%new
+- (void)dar_handleSettingsTwoFingerTap:(UITapGestureRecognizer *)gr {
+    if (!gr || gr.state != UIGestureRecognizerStateEnded) return;
+
+    BOOL antiRecallOn = dar_isAntiRecallEnabled();
+    BOOL blockReadOn = dar_isBlockReadReceiptEnabled();
+
+    NSString *title = dar_L(@"DouyinAntiRecall 快捷开关", @"DouyinAntiRecall Settings");
+    NSString *statusLine = [NSString stringWithFormat:
+        dar_L(@"防撤回：%@   |   防已读：%@\n（开启单向防已读后，对方看不到“已读”，自己红点照常消除）",
+              @"Anti-Recall: %@   |   No Read Receipt: %@\n(Stealth read: peers won't see 'Read', while your own unread badges clear normally)"),
+        antiRecallOn ? dar_L(@"已开启", @"ON") : dar_L(@"已关闭", @"OFF"),
+        blockReadOn ? dar_L(@"已开启", @"ON") : dar_L(@"已关闭", @"OFF")];
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title
+                                                                   message:statusLine
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+
+    NSString *arTitle = antiRecallOn
+        ? dar_L(@"🛡 消息防撤回：✅ 已开启（点击关闭）", @"🛡 Anti-Recall: ON (Tap to Disable)")
+        : dar_L(@"🛡 消息防撤回：⭕️ 已关闭（点击开启）", @"🛡 Anti-Recall: OFF (Tap to Enable)");
+    [sheet addAction:[UIAlertAction actionWithTitle:arTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        BOOL nextVal = !antiRecallOn;
+        dar_setAntiRecallEnabled(nextVal);
+        dar_showFloatingToast(self.view, nextVal
+            ? dar_L(@"✅ 已开启消息防撤回", @"✅ Anti-Recall Enabled")
+            : dar_L(@"⭕️ 已关闭消息防撤回", @"⭕️ Anti-Recall Disabled"));
+    }]];
+
+    NSString *rrTitle = blockReadOn
+        ? dar_L(@"👁 单向防已读回执：✅ 已开启（点击关闭）", @"👁 Block Read Receipts: ON (Tap to Disable)")
+        : dar_L(@"👁 单向防已读回执：⭕️ 已关闭（点击开启）", @"👁 Block Read Receipts: OFF (Tap to Enable)");
+    [sheet addAction:[UIAlertAction actionWithTitle:rrTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        BOOL nextVal = !blockReadOn;
+        dar_setBlockReadReceiptEnabled(nextVal);
+        dar_showFloatingToast(self.view, nextVal
+            ? dar_L(@"✅ 已开启单向防已读（对方看不到已读）", @"✅ Stealth Read Enabled")
+            : dar_L(@"⭕️ 已关闭防已读（恢复正常已读回执）", @"⭕️ Read Receipts Restored"));
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:dar_L(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width * 0.5,
+                                                                    self.view.bounds.size.height * 0.5,
+                                                                    1.0, 1.0);
+    }
+
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)recallMessage:(id)msg {
-    if (dar_isSelfRecalled(msg)) {
+    if (!dar_isAntiRecallEnabled() || dar_isSelfRecalled(msg)) {
         %orig;
         return;
     }
@@ -2853,20 +3078,259 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 %end
 
 %hook AWEIMAudioMessagePlayerManager
-- (void)stopPlayerIfRecalledMessageIsPlaying:(id)msg { if (dar_isSelfRecalled(msg)) %orig; }
+- (void)stopPlayerIfRecalledMessageIsPlaying:(id)msg { if (!dar_isAntiRecallEnabled() || dar_isSelfRecalled(msg)) %orig; }
 %end
 
 %hook AWEIMMediaDisplayDataController
-- (void)p_clearRecalledMessageAwemeModel:(id)msg { if (dar_isSelfRecalled(msg)) %orig; }
-- (void)handleMessageRecallNotification:(id)noti { if (dar_isSelfRecalled(noti)) %orig; }
+- (void)p_clearRecalledMessageAwemeModel:(id)msg { if (!dar_isAntiRecallEnabled() || dar_isSelfRecalled(msg)) %orig; }
+- (void)handleMessageRecallNotification:(id)noti { if (!dar_isAntiRecallEnabled() || dar_isSelfRecalled(noti)) %orig; }
 %end
 
 %hook AWEIMHistoryMediaDataManager
-- (void)recallMessage:(id)oldMsg toMessage:(id)newMsg { if (dar_isSelfRecalled(oldMsg) || dar_isSelfRecalled(newMsg)) %orig; }
+- (void)recallMessage:(id)oldMsg toMessage:(id)newMsg { if (!dar_isAntiRecallEnabled() || dar_isSelfRecalled(oldMsg) || dar_isSelfRecalled(newMsg)) %orig; }
 %end
 
 %hook AWEIMHistoryMediaDisplayDataCenter
-- (void)recallMessage:(id)oldMsg toMessage:(id)newMsg { if (dar_isSelfRecalled(oldMsg) || dar_isSelfRecalled(newMsg)) %orig; }
+- (void)recallMessage:(id)oldMsg toMessage:(id)newMsg { if (!dar_isAntiRecallEnabled() || dar_isSelfRecalled(oldMsg) || dar_isSelfRecalled(newMsg)) %orig; }
+%end
+
+// =============================================================================
+// 第九部分（B）：三层单向防已读回执引擎（我消红点，对方看不到“已读”，仍可查看对方已读）
+//   第 1 层：TIMXMessageMarkAsReadOperator / TIMXECOMMarkConversationReadHandler
+//            把抖音原生的 sendToServer 参数改为 NO —— 本地未读红点照常清零，且不向服务端发包！
+//   第 2 层：TIMXMarkReadSendToServerManager
+//            拦截所有延迟/批量已读上报任务入队与执行。
+//   第 3 层：TIMXAutoFallbackRequest / TIMXLongConnectionPBRequest
+//            底层 Protobuf 出口防火墙，识别并清空任何漏网的外发已读回执 PB 请求体。
+//   注：完全不干扰 TIMXOConversationReadReceipt / TIMXOMessageReadReceipt 拉取别人的已读状态！
+// =============================================================================
+
+static BOOL dar_neutralizeOutgoingReadReceiptPB(id pbReq) {
+    if (!pbReq) return NO;
+    id body = nil;
+    @try {
+        if ([pbReq respondsToSelector:NSSelectorFromString(@"body")]) {
+            body = [pbReq valueForKey:@"body"];
+        }
+    } @catch (NSException *e) {
+        return NO;
+    }
+    if (!body) return NO;
+
+    BOOL matched = NO;
+    NSArray<NSString *> *flagKeys = @[
+        @"hasMarkConversationReadBody",
+        @"hasBatchMarkReadBody",
+        @"hasMarkMessageReadRequestBody",
+        @"hasMarkConversationMessageReadRequestBody",
+        @"hasMarkStrangerConversationReadBody",
+        @"hasMarkStrangerAllConversationReadBody",
+        @"hasMarkCsbConvReadBody"
+    ];
+
+    for (NSString *fk in flagKeys) {
+        SEL sel = NSSelectorFromString(fk);
+        if (![body respondsToSelector:sel]) continue;
+        @try {
+            id v = [body valueForKey:fk];
+            if ([v respondsToSelector:@selector(boolValue)] && [v boolValue]) {
+                matched = YES;
+                break;
+            }
+        } @catch (NSException *e) {}
+    }
+
+    if (!matched) return NO;
+
+    // 抹空外发已读回执 PB 中的目标会话与已读游标，防止任何漏网包在服务端生效
+    @try {
+        if ([body respondsToSelector:NSSelectorFromString(@"hasMarkConversationReadBody")] &&
+            [[body valueForKey:@"hasMarkConversationReadBody"] boolValue]) {
+            id sub = [body valueForKey:@"markConversationReadBody"];
+            if (sub) {
+                if ([sub respondsToSelector:NSSelectorFromString(@"setConversationId:")]) [sub setValue:@"" forKey:@"conversationId"];
+                if ([sub respondsToSelector:NSSelectorFromString(@"setConversationShortId:")]) [sub setValue:@(0) forKey:@"conversationShortId"];
+                if ([sub respondsToSelector:NSSelectorFromString(@"setReadMessageIndex:")]) [sub setValue:@(0) forKey:@"readMessageIndex"];
+                if ([sub respondsToSelector:NSSelectorFromString(@"setReadMessageIndexV2:")]) [sub setValue:@(0) forKey:@"readMessageIndexV2"];
+                if ([sub respondsToSelector:NSSelectorFromString(@"setReadBadgeCount:")]) [sub setValue:@(0) forKey:@"readBadgeCount"];
+                if ([sub respondsToSelector:NSSelectorFromString(@"setServerMessageId:")]) [sub setValue:@(0) forKey:@"serverMessageId"];
+                if ([sub respondsToSelector:NSSelectorFromString(@"setSecurityConversationId:")]) [sub setValue:@"" forKey:@"securityConversationId"];
+            }
+        }
+        if ([body respondsToSelector:NSSelectorFromString(@"hasBatchMarkReadBody")] &&
+            [[body valueForKey:@"hasBatchMarkReadBody"] boolValue]) {
+            id sub = [body valueForKey:@"batchMarkReadBody"];
+            id arr = [sub respondsToSelector:NSSelectorFromString(@"markReadRequestsArray")] ? [sub valueForKey:@"markReadRequestsArray"] : nil;
+            if ([arr isKindOfClass:[NSMutableArray class]]) [(NSMutableArray *)arr removeAllObjects];
+        }
+        if ([body respondsToSelector:NSSelectorFromString(@"hasMarkMessageReadRequestBody")] &&
+            [[body valueForKey:@"hasMarkMessageReadRequestBody"] boolValue]) {
+            id sub = [body valueForKey:@"markMessageReadRequestBody"];
+            if (sub && [sub respondsToSelector:NSSelectorFromString(@"setConversationShortId:")]) [sub setValue:@(0) forKey:@"conversationShortId"];
+            id arr = [sub respondsToSelector:NSSelectorFromString(@"messageIdsArray")] ? [sub valueForKey:@"messageIdsArray"] : nil;
+            if (arr && [arr respondsToSelector:@selector(removeAll)]) {
+                [arr removeAll];
+            }
+        }
+    } @catch (NSException *e) {}
+
+    return YES;
+}
+
+%hook TIMXMessageMarkAsReadOperator
+
+- (void)ecom_markConversationAsRead:(id)conv tillPullIndex:(id)pullIdx tillBadgeCount:(id)badge convUnreadUnion:(id)unionObj sendToServer:(BOOL)send {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_OP ecom send=1->0");
+        %orig(conv, pullIdx, badge, unionObj, NO);
+        return;
+    }
+    %orig;
+}
+
+- (void)markConversationAsRead:(id)conv tillPullIndex:(id)pullIdx tillBadgeCount:(id)badge tillMuteReadBadgeCountInfos:(id)muteInfos sendToServer:(BOOL)send {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_OP mute5 send=1->0");
+        %orig(conv, pullIdx, badge, muteInfos, NO);
+        return;
+    }
+    %orig;
+}
+
+- (void)markConversationAsRead:(id)conv tillPullIndex:(id)pullIdx tillBadgeCount:(id)badge tillMuteReadBadgeCountInfos:(id)muteInfos sendToServer:(BOOL)send completion:(id)completion {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_OP mute6 send=1->0");
+        %orig(conv, pullIdx, badge, muteInfos, NO, completion);
+        return;
+    }
+    %orig;
+}
+
+- (void)markConversationAsRead:(id)conv tillPullIndex:(id)pullIdx tillBadgeCount:(id)badge tillThreadbadgeCountInfo:(id)threadInfo tillMuteReadBadgeCountInfos:(id)muteInfos sendToServer:(BOOL)send completion:(id)completion {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_OP thread7 send=1->0");
+        %orig(conv, pullIdx, badge, threadInfo, muteInfos, NO, completion);
+        return;
+    }
+    %orig;
+}
+
+- (void)markConversationAsRead:(id)conv tillPullIndex:(id)pullIdx tillBadgeCount:(id)badge tillThreadbadgeCountInfo:(id)threadInfo tillMuteReadBadgeCountInfos:(id)muteInfos sendToServer:(BOOL)send context:(id)context completion:(id)completion {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_OP thread8 send=1->0");
+        %orig(conv, pullIdx, badge, threadInfo, muteInfos, NO, context, completion);
+        return;
+    }
+    %orig;
+}
+
+- (void)markStrangerBoxConversationsAsReadWithSendToServerFlag:(BOOL)send {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_OP strangerBox send=1->0");
+        %orig(NO);
+        return;
+    }
+    %orig;
+}
+
+- (void)markAllConversationsAsReadWithSendToServerFlag:(BOOL)send {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_OP allConv send=1->0");
+        %orig(NO);
+        return;
+    }
+    %orig;
+}
+
+- (void)p_markConversationsAsReadWithReadIndexChangedConversations:(id)convs readIndexChangedConversationModels:(id)models sendToServerFlag:(BOOL)send {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_OP batchChanged send=1->0");
+        %orig(convs, models, NO);
+        return;
+    }
+    %orig;
+}
+
+%end
+
+%hook TIMXECOMMarkConversationReadHandler
+
+- (void)markConversationAsRead:(id)conv tillPullIndex:(id)pullIdx tillBadgeCount:(id)badge sendToServer:(BOOL)send {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_ECOM_READ_HANDLER4 send=1->0");
+        %orig(conv, pullIdx, badge, NO);
+        return;
+    }
+    %orig;
+}
+
+- (void)markConversationAsRead:(id)conv tillPullIndex:(id)pullIdx tillBadgeCount:(id)badge convUnreadUnion:(id)unionObj sendToServer:(BOOL)send {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_ECOM_READ_HANDLER5 send=1->0");
+        %orig(conv, pullIdx, badge, unionObj, NO);
+        return;
+    }
+    %orig;
+}
+
+- (void)syncMarkConversationAsRead:(id)conv tillPullIndex:(id)pullIdx tillBadgeCount:(id)badge convUnreadUnion:(id)unionObj sendToServer:(BOOL)send {
+    if (send && dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_ECOM_READ_SYNC5 send=1->0");
+        %orig(conv, pullIdx, badge, unionObj, NO);
+        return;
+    }
+    %orig;
+}
+
+%end
+
+%hook TIMXMarkReadSendToServerManager
+
+- (void)addTask:(id)task withId:(id)taskId {
+    if (dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_SERVER_MGR addTask");
+        return;
+    }
+    %orig;
+}
+
+- (void)runTaskWithTaskId:(id)taskId {
+    if (dar_isBlockReadReceiptEnabled()) {
+        dar_appendMetaLogLine(@"BLOCK_MARK_READ_SERVER_MGR runTask");
+        return;
+    }
+    %orig;
+}
+
+%end
+
+%hook TIMXAutoFallbackRequest
+
+- (void)configureWSRequest:(id)wsReq {
+    %orig;
+    if (dar_isBlockReadReceiptEnabled() && wsReq && [wsReq respondsToSelector:@selector(message)]) {
+        id msg = nil;
+        @try { msg = [wsReq valueForKey:@"message"]; } @catch (NSException *e) {}
+        if (dar_neutralizeOutgoingReadReceiptPB(msg)) {
+            dar_appendMetaLogLine(@"BLOCK_FALLBACK_WS_READ_RECEIPT");
+            if ([self respondsToSelector:@selector(setShouldSkipNetworkRequest:)]) {
+                self.shouldSkipNetworkRequest = YES;
+            }
+        }
+    }
+}
+
+%end
+
+%hook TIMXLongConnectionPBRequest
+
+- (void)willSend {
+    if (dar_isBlockReadReceiptEnabled() && dar_neutralizeOutgoingReadReceiptPB(self.message)) {
+        dar_appendMetaLogLine(@"NEUTRALIZE_PB_READ_RECEIPT");
+    }
+    %orig;
+}
+
 %end
 
 // 确保渲染防撤回居中提示的 YYLabel 开启触摸交互（保留抖音原生的暖橙黄色高亮样式，不强改颜色）
@@ -2934,6 +3398,10 @@ static NSAttributedString *dar_upgradeNativeOfflineRecallText(NSAttributedString
 %hook AWEExtensionNotificationService
 
 - (void)didReceiveNotificationRequest:(id)request withContentHandler:(void (^)(id))contentHandler {
+    if (!dar_isAntiRecallEnabledForExtension()) {
+        %orig;
+        return;
+    }
     NSString *reqID = nil;
     id rawContent = nil;
     NSDictionary *rawUserInfo = nil;
